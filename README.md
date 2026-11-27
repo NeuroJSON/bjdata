@@ -44,7 +44,10 @@ the following key features:
   type that is of great importance to the scientific community,
 - adopted **Little-Endian** as the default byte-order, as opposed to Big-Endian for UBJSON/MessagePack/CBOR,
 - only fixed-length data types are allowed in optimized container types (`$`), which means
-  `[{SHTFTZN` cannot follow `$`, but `UiuIlmLMhdDCB` are allowed
+  `[{SHTFTZN` cannot follow `$`, but `UiuIlmLMhdDCB` are allowed; likewise, a Structure-of-Arrays
+  record must take at least one byte
+- restricted the `[N] - no-op` marker to the places where a new element is expected: within
+  arrays, in place of an object key, and between the top-level values of a stream
 
 ![](./images/BJData_Diagram.png)
 
