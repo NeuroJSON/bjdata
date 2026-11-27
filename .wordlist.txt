@@ -95,3 +95,6 @@ BJData's
 NumPy's
 endianness
 significand
+boolean
+Mmap
+untyped
