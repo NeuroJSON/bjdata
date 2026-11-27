@@ -1005,6 +1005,34 @@ Payload: (3×8) + (3×8) + (3×4) + (3×1) = 63 bytes, columnar
 - `{` denotes "named fields" → fields as separate arrays (column-major)
 - No new markers needed
 
+**Nested objects and arrays in column-major layout:** every payload-less placeholder of the
+schema (a *leaf*: a numeric, boolean, null or string type marker or spec) consumes `count`
+values of the payload in turn, in the order the leaves appear in the schema (a depth-first walk
+of the schema). A nested object or an array field is not a column itself: each of its fields, or
+each of its elements, is, so a fixed-length array field of `k` elements contributes `k`
+columns, and a nested array field one column per element at its innermost level. The first leaf
+of the schema takes the first `count` values of the payload, the second leaf the next `count`
+values, and so on. The row-major layout is unchanged: each record is its leaf values in the same
+order.
+
+**Example:** 2 records `{"id": 1, "pos": {"x": 1.5, "y": 2.5}, "val": [11, 12]}` and
+`{"id": 2, "pos": {"x": 3.5, "y": 4.5}, "val": [21, 22]}`
+```
+{ $ { i2 id U  i3 pos { i1 x D  i1 y D }  i3 val [I I] } # i 2
+  <id₁:1><id₂:1>  <x₁:8><x₂:8>  <y₁:8><y₂:8>  <val₁[0]:2><val₂[0]:2>  <val₁[1]:2><val₂[1]:2>
+```
+The leaf columns are `id`, `pos.x`, `pos.y`, `val[0]` and `val[1]`, in schema order.
+
+**Example:** a nested array field, which need not be rectangular: 2 records
+`{"id": 1, "m": [[1, 2], [1, 2, 3]]}` and `{"id": 2, "m": [[4, 5], [4, 5, 6]]}`
+```
+{ $ { i2 id U  i1 m [[U U][U U U]] } # i 2
+  [1 2]  [1 4] [2 5]  [1 4] [2 5] [3 6]         // id, m[0][0], m[0][1], m[1][0], m[1][1], m[1][2]
+
+[ $ { i2 id U  i1 m [[U U][U U U]] } # i 2
+  [1  1 2  1 2 3]  [2  4 5  4 5 6]              // the same records, row-major
+```
+
 ---
 
 ### <a name="nested_container_in_schema"/>Nested Containers in Schema
