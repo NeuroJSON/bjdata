@@ -212,13 +212,76 @@ In BJData (using block-notation):
 
 ---
 ### <a name="value_noop"/>No-Op
-There is no equivalent to the `no-op` value in the original JSON specification. During
-decoding, No-Op values should be skipped.
+There is no equivalent to the `no-op` value in the original JSON specification. A
+`no-op` marker `N` is a _signal_ rather than a value: it may appear only where a parser
+expects a new element, and a parser shall skip it and continue parsing. Namely, `N` may
+appear
 
-The intended usage of the `no-op` value is as a valueless signal between a 
-producer (most likely a server) and a consumer (most likely a client) to indicate 
-activity, for example, as a keep-alive signal so that a client knows a server is 
-still working and hasn't hung or timed out.
+- as an element of an array, before, between or after the other elements;
+- in an object, in place of a key (before, between or after the name:value pairs),
+  but **not** between a key and its value, where a value is expected;
+- in a "stream", the sequence of top-level values of a file or connection (which is
+  itself an implicit, unbounded container), before, between or after the values.
+
+It **must not** appear anywhere else, including inside a container's header (between
+`[`/`{`, `$`, its type, `#` and its count), in place of a length, and in the payload of a
+strongly-typed container, whose elements carry no markers. A `no-op`
+
+- does not count towards a container's _count_;
+- has no type and shall never be decoded to a value (`null` or otherwise).
+
+This differs from UBJSON, which describes the `no-op` as a "valueless" value and does
+not explicitly prohibit it outside containers; some UBJSON parsers treat it as a
+protocol-level skip allowed anywhere, while others place restrictions similar to the
+above. BJData adopts the restricted form to avoid this ambiguity.
+
+For example, the following two arrays are equal:
+```
+[[]
+    [S][i][3][foo]
+    [S][i][3][bar]
+    [S][i][3][baz]
+[]]
+```
+and
+```
+[[]
+    [S][i][3][foo]
+    [N]
+    [S][i][3][bar]
+    [N]
+    [N]
+    [N]
+    [S][i][3][baz]
+    [N]
+    [N]
+[]]
+```
+and so are the following two objects (the `N` takes the place of a key, never of a
+value):
+```
+[{][#][i][2]
+    [i][3][foo][i][1]
+    [i][3][bar][i][1]
+```
+and
+```
+[{][#][i][2]
+    [N]
+    [i][3][foo][i][1]
+    [N]
+    [i][3][bar][i][1]
+    [N]
+```
+whereas `[{] [i][3][foo] [N] [i][1] [}]` is invalid.
+
+The `no-op` serves two purposes. Between a producer (most likely a server) and a consumer
+(most likely a client) it may be used as a keep-alive signal, so that a client knows a
+server is still working and has not hung or timed out. In a file, it acts as an
+efficient **delete** or slack: when an element is removed from a container, or a value
+is replaced in place by a shorter one, `no-op` bytes can be written over the bytes it no
+longer uses, instead of rewriting the whole container; the result parses as the
+container without them.
 
 ---
 ### <a name="value_bool"/>Boolean
