@@ -638,6 +638,9 @@ the following
 [[] [$] [type] [#] [[] [[] [Nx type] [nx] [Ny type] [Ny] [Nz type] [Nz] ... []] []] [a11 a21 a31 ... a21 a22 ...]
 ```
 represents the same column-major N-dimensional array of `type` and size `[Nx, Ny, Nz, ...]`.
+As always, an inner dimension array that has a _count_ (the first form) has no `]` of
+its own: the single `]` before the payload closes the outer, uncounted, array. The outer
+array **must** hold exactly one element, the dimension array.
 
 
 #### Example (a 2x3x4 `uint8` array):
