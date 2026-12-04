@@ -1353,9 +1353,9 @@ Represents an instantaneous point in time as seconds since the Unix epoch
 
 ##### Example
 
-Timestamp for 2024-01-15 10:30:00 UTC (epoch = 1705315800):
+Timestamp for 2024-01-15 10:30:00 UTC (epoch = 1705314600):
 ```
-[E][U][1][U][4][0x58][0x8D][0xA2][0x65]
+[E][U][1][U][4][0x28][0x09][0xA5][0x65]
 ```
 
 ---
@@ -1386,9 +1386,9 @@ epoch_us = unix_timestamp_seconds * 1_000_000 + microseconds
 
 ##### Example
 
-Timestamp for 2024-01-15 10:30:00.123456 UTC (epoch_us = 1705315800123456):
+Timestamp for 2024-01-15 10:30:00.123456 UTC (epoch_us = 1705314600123456):
 ```
-[E][U][2][U][8][0x40][0x15][0xE3][0xED][0xED][0x0C][0x06][0x00]
+[E][U][2][U][8][0x40][0x7C][0xF8][0x7E][0xF9][0x0E][0x06][0x00]
 ```
 
 ---
@@ -1417,10 +1417,10 @@ seconds plus nanoseconds since the Unix epoch. Compatible with NumPy's `datetime
 ##### Example
 
 Timestamp for 2024-01-15 10:30:00.123456789 UTC:
-- Seconds: 1705315800
+- Seconds: 1705314600
 - Nanoseconds: 123456789
 ```
-[E][U][3][U][12][0x78][0x8D][0xA2][0x65][0x00][0x00][0x00][0x00][0x15][0xCD][0x5B][0x07]
+[E][U][3][U][12][0x28][0x09][0xA5][0x65][0x00][0x00][0x00][0x00][0x15][0xCD][0x5B][0x07]
 ```
 
 ---
@@ -1505,7 +1505,7 @@ the datetime interpretation.
 
 An extension datetime record for 2024-01-15 10:30:00.123456 UTC:
 ```
-[E][U][6][U][8][0x40][0x15][0xE3][0xED][0xED][0x0C][0x06][0x00]
+[E][U][6][U][8][0x40][0x7C][0xF8][0x7E][0xF9][0x0E][0x06][0x00]
 ```
 
 ---
@@ -1539,7 +1539,7 @@ days = timedelta_us // 86_400_000_000
 
 Duration of 5 days, 3 hours, 30 minutes, 15.5 seconds (= 444615500000 μs):
 ```
-[E][U][7][U][8][0x60][0xAC][0x86][0x6E][0x67][0x00][0x00][0x00]
+[E][U][7][U][8][0xE0][0x20][0x26][0x85][0x67][0x00][0x00][0x00]
 ```
 
 ---
