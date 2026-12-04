@@ -144,14 +144,6 @@ reduce data file sizes as it extracts common data type markers to the header. It
 also helps a parser to pre-allocate necessary memory buffers before reading the 
 data payload.
 
-- A BJData file or stream may hold **more than one top-level value** (root), written
-one after another with no separator (`no-op` markers may sit before, between and after
-them, see [No-Op](#value_noop)). A parser
-that returns a single value returns the first root; a parser **should** offer a way to
-read all of them, in order. For example, a JSON-Mmap file stores its lookup table
-(`[["MmapVersion", ...], ...]`) as the first root and the document as the second, and
-data appended after the document are further roots.
-
 In the following sections, we use a **block-notation** to illustrate the layout
 of the encoded data. In this notation, the data type markers and individual 
 data payloads are enclosed by a pair of `[]`, strictly for illustration purposes.
