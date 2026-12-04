@@ -666,8 +666,8 @@ or **column-major** serialized form as
 - A _count_ **must** be non-negative (>= 0).
 - A parser **should** reject a _count_ (or a product of N-D dimensions) whose elements
 cannot fit in the remaining input, before allocating memory for them: every element of
-an untyped container, and every element of a typed container of a non-zero-byte type,
-takes at least one byte.
+a container takes at least one byte (an element of a strongly typed container takes the
+byte size of its type, and a Structure-of-Arrays record at least one byte).
 - A _count_ can be specified alone.
 - If a _count_ is specified, the container **must not** specify an end-marker.
 - A container that specifies a _count_ **must** contain the specified number of 
