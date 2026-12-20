@@ -99,3 +99,5 @@ significand
 boolean
 Mmap
 untyped
+neuroj
+njv
