@@ -65,6 +65,7 @@ Py
 JSONLab
 fangq
 js
+jdai
 jsonlab
 nlohmann
 npm
