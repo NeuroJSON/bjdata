@@ -1,10 +1,68 @@
 #!/usr/bin/env python3
-# njv.py - print the outline of a BJData (Draft 4), UBJSON or JSON file; a Python port of njv (Perl)
-# Usage: njv.py file.bjd [--max-data 100] [--max-str 200] [--debug] [--big-endian]
+r"""njv.py - print the outline of a BJData (Draft 4), UBJSON or JSON file; a Python port of njv
+
+Usage: njv.py file.bjd [--max-data 100] [--max-str 200] [--debug] [--big-endian]
+
+Prints each top-level value of the file as indented, JSON-like text, keeping only the start of
+long data, so that the layout of even a large file can be seen at a glance. Every value is read
+as the specification says, so the outline is exact, and a file that breaks the specification is
+reported where it does, not guessed at.
+
+Options
+  --max-data N        a container of more than N items shows its first 4 (default 100)
+  --max-str N         a string of more than N characters keeps its first and last N/2 (default 200)
+  --debug             also print the byte offset and marker of each value as it is read
+  --big-endian, --be  read UBJSON (or BJData Draft 1): big-endian numbers, and typed
+                      containers of any type
+
+Input
+  BJData Draft 4 (https://github.com/NeuroJSON/bjdata): little-endian numbers, one or more
+  top-level values, no-op (N) markers skipped wherever the specification allows them.
+  JSON, if the file starts with [ or { and parses as one or more JSON values (NDJSON too):
+  shown the same way, with the keys in their original order.
+
+Output
+  null, true, false, 3.5       as in JSON; float32 (d) with 7 significant digits; NaN, Inf, -Inf
+  "text"                       strings (S) and chars (C), UTF-8 if valid, else Latin-1, with
+                               \" \\ \n \t \r escaped and other control characters as \uXXXX
+  3.14159265358979323846       high-precision numbers (H), unquoted
+  [1, 2, 3]                    a list: on one line if short and flat, else an item a line
+  {"key": value}               an object, written with one member a line
+  ... (N more)                 the items past the first 4 of a list, object or SoA longer
+                               than --max-data
+  <N values: [0,1,2,3]...>     a typed 1-D array longer than --max-data
+  <[2 3 4] col: [...]>         a typed N-D array (#[dims] or #[[dims]]): its dims, row- or
+                               column-major (row, col), and its values in stored order
+  <SOA row dims=[3]> [...]     a structure of arrays ([${schema}#n row-major, {${schema}#n
+                               column-major), shown as records; fixed strings, dictionaries
+                               ([$S#n ...) and offset tables ([$U]) decoded
+  <epoch_s: 1705314600>        a reserved extension type (E), decoded: epoch_s, epoch_us,
+                               epoch_ns, date, time_s, datetime_us, timedelta_us, complex64,
+                               complex128, uuid
+  <ext:99:616263>              any other extension type: its id and payload in hex
+
+Errors
+  Reading stops at the first byte that breaks the specification, printing "Error at <offset>:
+  <reason>" and a hex dump of the bytes around it, with exit code 1. Errors include counts or
+  lengths past the end of the data, unknown or invalid markers, typed containers without a
+  count, no-ops where none is allowed, SoA records of 0 bytes and invalid offset tables.
+
+Examples
+  njv.py data.bjd                             the outline, up to 100 items a container
+  njv.py data.bjd --max-data 10 --max-str 40  a shorter outline
+  njv.py data.ubj --be                        a UBJSON file
+  njv.py data.json                            a JSON file, shown the same way
+
+The Perl njv, njv.py (Python 3) and njv.js (Node.js, or a web page) are the same program and
+print the same text.
+
+Author:  Qianqian Fang <q.fang at neu.edu>
+License: BSD-3-clause
+"""
 import sys, re, argparse
 from struct import Struct, calcsize, unpack
 
-ap = argparse.ArgumentParser(prog='njv.py', description='print the outline of a BJData, UBJSON or JSON file')
+ap = argparse.ArgumentParser(prog='njv.py', description=__doc__.split('\n')[0].split(' - ')[1])
 ap.add_argument('file')
 ap.add_argument('--max-data', type=int, default=100, help='values shown of a container (100)')
 ap.add_argument('--max-str', type=int, default=200, help='characters shown of a string (200)')
