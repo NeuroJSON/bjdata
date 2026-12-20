@@ -13,7 +13,6 @@
 [submodule "lib/python/pybj"]
 	path = lib/python/pybj
 	url = https://github.com/NeuroJSON/pybj.git
-	branch = bjdata
 [submodule "lib/python/pyjdata"]
 	path = lib/python/pyjdata
 	url = https://github.com/NeuroJSON/pyjdata.git
@@ -23,3 +22,9 @@
 [submodule "lib/dart/dart-bjdata"]
 	path = lib/dart/dart-bjdata
 	url = https://github.com/nebkat/dart-bjdata.git
+[submodule "lib/cpp/jdai"]
+	path = lib/cpp/jdai
+	url = https://github.com/NeuroJSON/jdai.git
+[submodule "lib/rust/jdai-rs"]
+	path = lib/rust/jdai-rs
+	url = https://github.com/NeuroJSON/jdai-rs.git

@@ -24,6 +24,8 @@ Libraries that support this specification include
 - MATLAB/Octave: **JSONLab** (Debian/Ubuntu/Fedora: `sudo apt-get install octave-jsonlab`, GitHub: https://github.com/NeuroJSON/jsonlab)
 - C: **ubj** (GitHub: https://github.com/NeuroJSON/ubj)
 - C++: **JSON for Modern C++** (v3.11.0 or later) (https://github.com/nlohmann/json/)
+- C/C++/Python: **jdai** (PIP: https://pypi.org/project/jdai/, GitHub: https://github.com/NeuroJSON/jdai)
+- Rust: **jdai** (crates.io: https://crates.io/crates/jdai, GitHub: https://github.com/NeuroJSON/jdai-rs)
 - JavaScript: **bjd** (npm: https://www.npmjs.com/package/bjd, GitHub: https://github.com/NeuroJSON/js-bjdata)
 - Dart: **bjdata** (pub.dev: https://pub.dev/packages/bjdata, GitHub: https://github.com/nebkat/dart-bjdata)
 
