@@ -1,434 +1,247 @@
 #!/usr/bin/env perl
-# njv - BJData/Binary JSON viewer with SOA support
+# njv - print the outline of a BJData (Draft 4), UBJSON or JSON file
 # Usage: njv file.bjd [--max-data 100] [--max-str 200] [--debug] [--big-endian]
+#
+# A rough outline without njv (keys, types and sizes of large arrays; first item of each list):
+#   perl -l -0777ne '%z=split//,"i1U1I2u2l4m4L8M8h2d4D8C1B1";$B=$_;$p=$d=0;sub c{substr$B,$p++,1}sub k{$p++while($a=substr$B,$p,1)eq"N";die if$p>length$B;$a}sub e{k eq$_[0]&&++$p}sub r{$s=$z{$_[0]};unpack"Q<",substr($B,($p+=$s)-$s,$s)."\0"x8}sub i{r(c)}sub D{e("[")||return i();$c=e"[";$t=e("\$")&&c;$x=1;if(e"#"){$x*=r($t||c)for 1..i()}else{$x*=i()while k ne"]";$p++}$p++if$c;$x}sub F{my($m,$r)=c;$z{$m}//($m=~/[TZ]/?$m eq"T":$m=~/[SH]/?i():$m eq"{"?do{$p+=i(),$r+=F()while k ne"}";$p++;$r}:e("\$")?($t=c)=~/[SH]/?do{e"#";$n=i();$p+=i()for 1..$n;$n<256?1:$n<65536?2:4}:do{$p++;push@o,$t;$z{$t}}:do{$r+=F()while k ne"]";$p++;$r})}sub P{print"  "x$d,@_ unless$q}sub V{my($h,$m)=(@_,c);$p+=$z{$m};$m eq"E"&&i();$p+=i()if$m=~/[SHE]/;if($m=~/[[{]/){my($o,$t,$n,$c)=($m eq"{",e("\$")&&c,-1,0);if($t eq"{"){local@o;$p--;$R=F();e"#";$n=D();$p+=$R*$n;$p+=$n*$z{$_},$p+=r($_)for@o;return P"$h\[SoA x$n]"}$n=D()if e"#";if($t){$o?map{$p+=i()+$z{$t}}1..$n:($p+=$n*$z{$t});return P"$h\[$t x$n]"}P$h.$m;local$d=$d+1;while($n<0?k ne($o?"}":"]"):$c<$n){k;local$q=$c++&&!$o||$q;V($o&&substr($B,($p+=$l=i())-$l,$l).": ")}$n<0&&$p++;return}$h&&P$h.$m}V""while k ne"";' file.bjd
 use strict;
 use warnings;
 use Getopt::Long;
-use Encode qw(decode);
 
-my $JSON;
+my ( $max_data, $max_str, $debug, $big ) = ( 100, 200, 0, 0 );
+GetOptions( 'max-data=i' => \$max_data, 'max-str=i' => \$max_str, debug => \$debug, 'big-endian|be' => \$big );
+my $file = shift // die "Usage: njv <file> [--max-data N] [--max-str N] [--debug] [--big-endian]\n";
+open my $fh, '<:raw', $file or die "Can't open $file: $!\n";
+my $buf = do { local $/; <$fh> };
+binmode STDOUT, ':utf8';
+print "# File: $file (", length $buf, " bytes)\n\n";
 
-BEGIN {
-    eval { require JSON::XS; $JSON = JSON::XS->new } or do { require JSON::PP; $JSON = JSON::PP->new }
-}
-binmode( STDOUT, ':utf8' );
+# unpack templates of the fixed-size types; --big-endian reads UBJSON (and BJData Draft 1)
+my %M = ( i => 'c', U => 'C', I => 's<', u => 'S<', l => 'l<', m => 'L<', L => 'q<', M => 'Q<',
+          h => 'S<', d => 'f<', D => 'd<', C => 'C', B => 'C' );
+if ($big) { s/</>/ for values %M }
+my %SZ = map { $_ => length pack $M{$_}, 0 } keys %M;
 
-my ( $max_data, $max_str, $debug, $big_endian ) = ( 100, 200, 0, 0 );
-GetOptions( 'max-data=i' => \$max_data, 'max-str=i' => \$max_str, debug => \$debug, 'big-endian|be' => \$big_endian );
-die "Usage: njv <file> [--max-data N] [--max-str N] [--debug] [--big-endian]\n" unless @ARGV;
+# reserved extension types: name, unpack template of the payload, display format
+my %EXT = ( 1 => [ 'epoch_s', 'L<', '%s' ], 2 => [ 'epoch_us', 'q<', '%s' ], 3 => [ 'epoch_ns', 'q<L<', '%s.%09d' ],
+    4 => [ 'date', 's<CC', '%d-%02d-%02d' ], 5 => [ 'time_s', 'CCCx', '%02d:%02d:%02d' ],
+    6 => [ 'datetime_us', 'q<', '%s' ], 7 => [ 'timedelta_us', 'q<', '%s' ], 8 => [ 'complex64', 'f<f<', '%.7g%+.7gi' ],
+    9 => [ 'complex128', 'd<d<', '%.15g%+.15gi' ], 10 => [ 'uuid', 'H8H4H4H4H12', '%s-%s-%s-%s-%s' ] );
 
-my $filename = shift;
-open my $fh, '<:raw', $filename or die "Can't open $filename: $!";
-my $buffer = do { local $/; <$fh> };
-close $fh;
-print "# File: $filename (" . length($buffer) . " bytes)\n\n";
+my $PRE = $max_data < 4 ? $max_data : 4;    # values shown of a container longer than --max-data
+my $pos = 0;
+our ( $depth, $row, $rec, $count, $payload, @OFF ) = (0);    # nesting; the SoA being read
 
-my $endian = $big_endian ? '>' : '<';
-my %M      = (
-    i => [ 1, "c" ],
-    U => [ 1, "C" ],
-    I => [ 2, "s$endian" ],
-    u => [ 2, "S$endian" ],
-    l => [ 4, "l$endian" ],
-    m => [ 4, "L$endian" ],
-    L => [ 8, "q$endian" ],
-    M => [ 8, "Q$endian" ],
-    h => [ 2, "S$endian" ],
-    d => [ 4, "f$endian" ],
-    D => [ 8, "d$endian" ],
-    C => [ 1, "C" ],
-    B => [ 1, "C" ]
-);
-my %INT_TYPES   = map { $_ => 1 } qw(i U I u l m L M);
-my %NUM_TYPES   = ( %INT_TYPES, map { $_ => 1 } qw(h d D) );
-my %FIXED_TYPES = ( %NUM_TYPES, C => 1, B => 1 );
-my ( $pos, $depth ) = ( 0, 0 );
+# reading bytes
+sub left  { length($buf) - $pos }
+sub fits  { die "a count larger than the data\n" if $_[0] > left() }
+sub take  { fits( $_[0] ); $pos += $_[0]; substr $buf, $pos - $_[0], $_[0] }
+sub peek  { substr $buf, $pos, 1 }
+sub eat   { peek() eq $_[0] and ++$pos }       # consume $_[0] if it is next
+sub skipN { $pos++ while peek() eq 'N'; peek() }    # skip no-ops, return the next byte
+sub mk    { $_[0] =~ /^[!-~]$/ ? "'$_[0]'" : sprintf '0x%02x', ord $_[0] }
+sub prod  { my $n = 1; $n *= $_ for @_; $n }
 
-sub remaining { length($buffer) - $pos }
-sub peek      { $pos < length($buffer) ? substr( $buffer, $pos, 1 ) : '' }
-
-sub read_bytes {
-    die "EOF at $pos\n" if $pos + $_[0] > length($buffer);
-    my $r = substr( $buffer, $pos, $_[0] );
-    $pos += $_[0];
-    $r;
-}
-sub log_debug { print "# " . sprintf( "%6d", $pos ) . ": " . ( "  " x $depth ) . "$_[0]\n" if $debug }
-
-sub safe_decode {
-    my $s = eval { decode( 'UTF-8', $_[0], Encode::FB_CROAK ) };
-    defined $s ? $s : decode( 'ISO-8859-1', $_[0] );
+sub half {                                          # IEEE 754 half precision
+    my ( $s, $e, $f ) = ( $_[0] >> 15, $_[0] >> 10 & 31, $_[0] & 1023 );
+    return $f ? 'NaN' : ( $s ? '-' : '' ) . 'Inf' if $e == 31;
+    ( $s ? -1 : 1 ) * ( $e ? 1024 + $f : 2 * $f ) * 2**( $e - 25 );
 }
 
-sub half_to_float {
-    my ( $sign, $exp, $mant ) = ( ( $_[0] >> 15 ) & 1, ( $_[0] >> 10 ) & 0x1f, $_[0] & 0x3ff );
-    return
-        $exp == 0 && $mant == 0 ? 0.0
-      : $exp == 31 ? ( $mant == 0 ? ( $sign ? "-" : "" ) . "Inf" : "NaN" )
-      : ( 1 - 2 * $sign ) * ( $exp ? ( 1 + $mant / 1024 ) * 2**( $exp - 15 ) : $mant / 1024 * 2**-14 );
+sub num {    # a value of fixed-size type $t, from the bytes $raw or the input
+    my ( $t, $raw ) = @_;
+    my $v = unpack $M{$t}, $raw // take( $SZ{$t} );
+    $t eq 'h' ? half($v) : $t eq 'd' ? sprintf( '%.7g', $v ) : $t eq 'C' ? str( chr $v ) : $v;
 }
 
-sub read_int { my $m = shift // read_bytes(1); unpack( $M{$m}[1], read_bytes( $M{$m}[0] ) ) }
-
-sub read_num {
-    my $v = unpack( $M{ $_[0] }[1], $_[1] // read_bytes( $M{ $_[0] }[0] ) );
-    $_[0] eq 'h' ? half_to_float($v) : $v;
-}
-sub read_str { my $n = read_int(); $n ? safe_decode( read_bytes($n) ) : "" }
-
-sub read_dims {
-    my ( $elem_type, $count );
-    if ( peek eq '$' ) { read_bytes(1); $elem_type = read_bytes(1) }
-    if ( peek eq '#' ) { read_bytes(1); $count     = read_int() }
-    my @dims;
-    if ( $count && $elem_type ) {
-        @dims = map { read_num($elem_type) } 1 .. $count;
-    }
-    elsif ($count) {
-        @dims = map { read_int() } 1 .. $count;
-    }
-    else { push @dims, read_value() while peek ne ']'; read_bytes(1) }
-    log_debug("dims: @dims");
-    return @dims;
+sub uint {    # an integer with its marker: a count, length or dimension
+    my $t = take(1);
+    die 'expected an integer, found ' . mk($t) . "\n" unless $t =~ /^[iUIulmLM]$/;
+    my $v = num($t);
+    die "negative count $v\n" if $v < 0;
+    $v;
 }
 
-sub read_typed {
-    my ( $marker, $count ) = @_;
-    return [ map { read_bytes(1) eq 'T' ? \1 : \0 } 1 .. $count ] if $marker =~ /^[TF]$/;
-    my ( $size, $fmt ) = @{ $M{$marker} };
-    return "<truncated>" if $count * $size > remaining();
-    if ( $count > $max_data ) {
-        my @preview = map { read_num($marker) } 1 .. 8;
-        read_bytes( ( $count - 8 ) * $size );
-        return "<$count values: [" . join( ",", @preview[ 0 .. 3 ] ) . "]...>";
-    }
-    return [ map { read_num($marker) } 1 .. $count ];
+# text
+my %ESC = ( "\n" => '\n', "\t" => '\t', "\r" => '\r' );
+sub cut { length $_[0] > $max_str ? substr( $_[0], 0, $max_str / 2 ) . '...' . substr( $_[0], -$max_str / 2 ) : $_[0] }
+
+sub str {    # bytes as a quoted string (UTF-8 if valid, else Latin-1); H, a big number, unquoted
+    my ( $s, $m ) = @_;
+    utf8::decode($s);
+    $s = cut($s);
+    return $s if ( $m // '' ) eq 'H';
+    $s =~ s/(["\\])/\\$1/g;
+    $s =~ s{([\x00-\x1f])}{$ESC{$1} // sprintf '\u%04x', ord $1}ge;
+    qq("$s");
+}
+sub key  { str( take( uint() ) ) }
+sub ind  { $_[0] =~ s/\n/\n  /gr }
+sub more { my $n = shift; ( @_, $n > @_ ? '... (' . ( $n - @_ ) . ' more)' : () ) }    # @_ of $n items
+sub cap  { more( scalar @_, @_ > $max_data ? @_[ 0 .. $PRE - 1 ] : @_ ) }
+
+sub arr {    # a list: on one line if short and flat, else an item a line
+    my $s = '[' . join( ', ', @_ ) . ']';
+    @_ <= 10 && length $s < 80 && $s !~ /\n/ ? $s : "[\n" . join( ",\n", map { '  ' . ind($_) } @_ ) . "\n]";
 }
 
-sub read_schema_field {
-    my $marker = peek;
-    if ( $FIXED_TYPES{$marker} ) {
-        read_bytes(1);
-        return { type => 'fixed', bytes => $M{$marker}[0], fmt => $M{$marker}[1], marker => $marker };
-    }
-    if ( $marker =~ /^[TF]$/ ) { read_bytes(1); return { type => 'bool',   bytes => 1 } }
-    if ( $marker eq 'Z' )      { read_bytes(1); return { type => 'null',   bytes => 0 } }
-    if ( $marker =~ /^[SH]$/ ) { read_bytes(1); return { type => 'string', bytes => read_int(), enc => 'fixed' } }
-    if ( $marker eq '[' ) {
-        read_bytes(1);
-        if ( peek eq '$' ) {
-            read_bytes(1);
-            my $inner = read_bytes(1);
-            if ( $inner =~ /^[SH]$/ ) {
-                read_bytes(1);
-                my $n    = read_int();
-                my @dict = map { read_str() } 1 .. $n;
-                my ( $ib, $im ) = $n <= 255 ? ( 1, 'U' ) : $n <= 65535 ? ( 2, 'u' ) : ( 4, 'm' );
-                return { type => 'string', bytes => $ib, enc => 'dict', dict => \@dict, im => $im };
-            }
-            if ( $INT_TYPES{$inner} ) {
-                read_bytes(1);
-                return { type => 'string', bytes => $M{$inner}[0], enc => 'offset', im => $inner };
-            }
-        }
-        my ( @elems, $bytes );
-        while ( peek ne ']' ) {
-            my $em = read_bytes(1);
-            if ( $FIXED_TYPES{$em} ) {
-                push @elems, { type => 'fixed', bytes => $M{$em}[0], fmt => $M{$em}[1], marker => $em };
-                $bytes += $M{$em}[0];
-            } elsif ( $em =~ /^[TF]$/ ) {
-                push @elems, { type => 'bool', bytes => 1 };
-                $bytes += 1;
-            }
-        }
-        read_bytes(1);
-        return { type => 'array', bytes => $bytes, elems => \@elems };
-    }
-    if ( $marker eq '{' ) {
-        read_bytes(1);
-        my ( @fields, $bytes );
-        while ( peek ne '}' ) {
-            my $name = read_str();
-            my $f    = read_schema_field();
-            $f->{name} = $name;
-            push @fields, $f;
-            $bytes += $f->{bytes};
-        }
-        read_bytes(1);
-        return { type => 'struct', bytes => $bytes, fields => \@fields };
-    }
-    die "Unknown schema marker: $marker";
+sub obj {    # name, value, name, value, ...: a member a line
+    my @kv = @_;
+    my @l  = map { "$kv[2*$_]: " . ind( $kv[ 2 * $_ + 1 ] ) } 0 .. @kv / 2 - 1;
+    @l ? "{\n" . join( ",\n", map { "  $_" } cap(@l) ) . "\n}" : '{}';
 }
 
-sub decode_field {
-    my ( $field, $payload, $offset, $rec_idx ) = @_;
-    $offset //= 0;
-    my $raw = substr( $payload, $offset, $field->{bytes} );
-
-    if ( $field->{type} eq 'fixed' ) {
-        my $val = read_num( $field->{marker}, $raw );
-        return $field->{marker} eq 'C' ? chr($val) : $val;
-    }
-    return substr( $raw, 0, 1 ) eq 'T' ? \1 : \0 if $field->{type} eq 'bool';
-    return undef                                 if $field->{type} eq 'null';
-    if ( $field->{type} eq 'string' ) {
-        if ( $field->{enc} eq 'fixed' ) { $raw =~ s/\0+$//; return safe_decode($raw) }
-        if ( $field->{enc} eq 'dict' )  { return $field->{dict}[ read_num( $field->{im}, $raw ) ] // '' }
-        if ( $field->{enc} eq 'offset' ) {
-            my $idx = read_num( $field->{im}, $raw );
-            my ( $s, $e ) = @{ $field->{offsets} }[ $idx, $idx + 1 ];
-            return $e > $s ? safe_decode( substr( $field->{strbuf}, $s, $e - $s ) ) : '';
-        }
-    }
-    if ( $field->{type} eq 'array' ) {
-        my ( @arr, $off );
-        for my $elem ( @{ $field->{elems} } ) {
-            push @arr, decode_field( $elem, $raw, $off, $rec_idx );
-            $off += $elem->{bytes};
-        }
-        return \@arr;
-    }
-    if ( $field->{type} eq 'struct' ) {
-        my ( %rec, @keys, $off );
-        for my $f ( @{ $field->{fields} } ) {
-            push @keys, $f->{name};
-            $rec{ $f->{name} } = decode_field( $f, $raw, $off, $rec_idx );
-            $off += $f->{bytes};
-        }
-        return { _keys => \@keys, _data => \%rec };
-    }
-    return undef;
+# values
+sub value {    # one value: its marker is read, or is $m in a typed container
+    my $m = shift // take(1);
+    printf "# %6d: %s%s\n", $pos, '  ' x $depth, mk($m) if $debug;
+    return { Z => 'null', T => 'true', F => 'false' }->{$m} if $m =~ /^[ZTF]$/;
+    return num($m)                    if $SZ{$m};
+    return str( take( uint() ), $m )  if $m =~ /^[SH]$/;
+    return ext()                      if $m eq 'E';
+    return container($m)              if $m =~ /^[[{]$/;
+    die 'unknown marker ' . mk($m) . "\n";
 }
 
-sub read_soa {
-    my ( $layout, $brace_consumed ) = @_;
-    log_debug("SOA $layout-major");
-    $depth++;
-    read_bytes(1) unless $brace_consumed;
-    my ( @fields, $rec_bytes );
-    while ( peek ne '}' ) {
-        my $name = read_str();
-        my $f    = read_schema_field();
-        $f->{name} = $name;
-        push @fields, $f;
-        $rec_bytes += $f->{bytes};
-    }
-    read_bytes(1);
-    read_bytes(1) while peek eq 'N';
-    die "Expected # after SOA schema at $pos" unless read_bytes(1) eq '#';
-
-    my ( $count, @dims );
-    if ( peek eq '[' ) {
-        read_bytes(1);
-        my $col_major_nd = peek eq '[';
-        read_bytes(1) if $col_major_nd;
-        @dims = read_dims();
-        read_bytes(1) if $col_major_nd && peek eq ']';
-        $count = 1;
-        $count *= $_ for @dims;
-    } else {
-        $count = read_int();
-        @dims  = ($count);
-    }
-
-    my $payload = read_bytes( $rec_bytes * $count );
-    for my $f ( grep { ( $_->{enc} // '' ) eq 'offset' } @fields ) {
-        $f->{offsets} = [ map { read_num( $f->{im} ) } 0 .. $count ];
-        $f->{strbuf}  = $f->{offsets}[-1] > 0 ? read_bytes( $f->{offsets}[-1] ) : '';
-    }
-
-    my @records;
-    my $decode_count = $count > $max_data ? 4 : $count;
-    for my $i ( 0 .. $decode_count - 1 ) {
-        my ( %rec, @keys );
-        my $col_off = 0;
-        for my $f (@fields) {
-            push @keys, $f->{name};
-            my $off = $layout eq 'column' ? $col_off + $i * $f->{bytes} : $i * $rec_bytes + $col_off;
-            $rec{ $f->{name} } = decode_field( $f, $payload, $off, $i );
-            $col_off += $layout eq 'column' ? $f->{bytes} * $count : $f->{bytes};
-        }
-        push @records, { _keys => \@keys, _data => \%rec };
-    }
-    $depth--;
-
-    if ( $count > $max_data ) {
-        return
-            "<SOA $layout dims=[@dims]: "
-          . join( ", ", map { fmt_val($_) } @records )
-          . ", ... ("
-          . ( $count - 4 )
-          . " more)>";
-    }
-    return { _soa => $layout, _dims => \@dims, _records => \@records };
+sub ext {    # [E][type id][length][payload]
+    my ( $id, $raw ) = ( uint(), take( uint() ) );
+    my ( $name, $u, $f ) = @{ $EXT{$id} // [] };
+    return "<$name: " . sprintf( $f, unpack $u, $raw ) . '>' if $name && length $raw == length pack $u, (0) x 5;
+    "<ext:$id:" . unpack( 'H*', $raw ) . '>';
 }
 
-sub read_array {
-    $depth++;
-    my ( $elem_type, $count );
-    if ( peek eq '$' ) {
-        read_bytes(1);
-        $elem_type = read_bytes(1);
-        log_debug("type: $elem_type");
-        if ( $elem_type eq '{' ) { $depth--; return read_soa( 'row', 1 ) }
-    }
-    if ( peek eq '#' ) {
-        read_bytes(1);
-        if ( peek eq '[' ) {
-            read_bytes(1);
-            my $col = peek eq '[';
-            read_bytes(1) if $col;
-            my @dims = read_dims();
-            read_bytes(1) if $col && peek eq ']';
-            my $total = 1;
-            $total *= $_ for @dims;
-            my $size  = $M{$elem_type}[0];
-            my $order = $col ? "col" : "row";
-            $depth--;
-            return "<[@dims] $order: truncated>" if $total * $size > remaining();
-
-            if ( $total > $max_data ) {
-                my @preview = map { read_num($elem_type) } 1 .. 8;
-                read_bytes( ( $total - 8 ) * $size );
-                return "<[@dims] $order: [" . join( ",", @preview[ 0 .. 3 ] ) . "]...>";
-            }
-            return [ map { read_num($elem_type) } 1 .. $total ];
-        }
-        $count = read_int();
-        log_debug("count: $count");
-    }
-
-    my $result;
-    if ( defined $count && defined $elem_type ) {
-        $result = read_typed( $elem_type, $count );
-    } elsif ( defined $count ) {
-        $result = [ map { read_value() } 1 .. $count ];
-    } else {
-        $result = [];
-        push @$result, read_value() while peek ne ']';
-        read_bytes(1);
-    }
-    $depth--;
-    return $result;
+sub items {    # $n items, or items up to the byte $end; no-ops before each are skipped
+    my ( $n, $end, $f ) = @_;
+    if ( defined $n ) { fits($n); return map { skipN(); $f->() } 1 .. $n }
+    my @v;
+    push @v, $f->() while skipN() ne $end;
+    $pos++;
+    @v;
 }
 
-sub read_object {
-    $depth++;
-    my ( $elem_type, $count );
-    if ( peek eq '$' ) {
-        read_bytes(1);
-        $elem_type = read_bytes(1);
-        log_debug("type: $elem_type");
-        if ( $elem_type eq '{' ) { $depth--; return read_soa( 'column', 1 ) }
-    }
-    if ( peek eq '#' ) {
-        read_bytes(1);
-        $count = read_int();
-        log_debug("count: $count");
-    }
-
-    my ( @keys, %data );
-    my $read_kv = sub {
-        my $key = safe_decode( read_bytes( read_int() ) );
-        log_debug("key: $key");
-        push @keys, $key;
-        $data{$key} = defined $elem_type ? read_num($elem_type) : read_value();
-    };
-    if ( defined $count ) { $read_kv->() for 1 .. $count }
-    else                  { $read_kv->() while peek ne '}'; read_bytes(1) }
-    $depth--;
-    return { _keys => \@keys, _data => \%data };
+sub count {    # after #: (undef, n), or N-D dims: (row, dims) for [dims], (col, dims) for [[dims]]
+    return ( undef, uint() ) unless eat('[');
+    my $col = eat('[');
+    my @d   = dims();
+    die "expected ] after the dims\n" if $col && !eat(']');
+    ( $col ? 'col' : 'row', @d );
 }
 
-sub read_value {
-    my $marker = read_bytes(1);
-    log_debug( "marker: " . ( $marker ge ' ' && $marker lt "\x7f" ? $marker : sprintf( "%02x", ord($marker) ) ) );
-    return undef                               if $marker eq 'Z';
-    return read_value()                        if $marker eq 'N';
-    return \1                                  if $marker eq 'T';
-    return \0                                  if $marker eq 'F';
-    return read_num($marker)                   if $NUM_TYPES{$marker};
-    return chr( unpack( 'C', read_bytes(1) ) ) if $marker eq 'C';
-    return unpack( 'C', read_bytes(1) )        if $marker eq 'B';
-    return read_str()                          if $marker eq 'S';
-    return "HighPrec(" . read_str() . ")"      if $marker eq 'H';
-    return read_extension()                    if $marker eq 'E';
-    if ( $marker eq '[' ) { log_debug("array [");  return read_array() }
-    if ( $marker eq '{' ) { log_debug("object {"); return read_object() }
-    die "Unknown marker '$marker' at " . ( $pos - 1 ) . "\n";
+sub dims {    # after [: integers, typed ($) and counted (#), counted, or up to ]
+    my $t = eat('$') ? take(1) : undef;
+    my $n = eat('#') ? uint()  : undef;
+    return items( $n, ']', \&uint ) unless defined $t;
+    die 'invalid dims type ' . mk($t) . "\n" unless defined $n && $t =~ /^[iUIulmLM]$/;
+    fits( $n * $SZ{$t} );
+    map { num($t) } 1 .. $n;
 }
 
-sub fmt_val {
-    my ( $val, $ind ) = @_;
-    $ind //= 0;
-    my $pad = "  " x $ind;
-    return "null" unless defined $val;
-    return $$val ? "true" : "false" if ref($val) eq 'SCALAR';
-    return $val                     if !ref($val) && $val =~ /^<.*>$/s;
-    return $val                     if !ref($val) && $val =~ /^-?[\d.eE+\-]+$/ && $val ne '';
-    if ( !ref($val) ) {
-        my $s =
-          length($val) > $max_str ? substr( $val, 0, $max_str / 2 ) . "..." . substr( $val, -$max_str / 2 ) : $val;
-        $s =~ s/"/\\"/g;
-        return "\"$s\"";
+sub container {    # after [ or {: an array or object, optionally with a type ($) and count (#)
+    my $obj = shift eq '{';
+    local $depth = $depth + 1;
+    my $t = eat('$') ? take(1) : undef;
+    return soa( !$obj ) if defined $t && $t eq '{' && !$big;
+    die 'invalid container type ' . mk($t) . "\n" if defined $t && !$SZ{$t} && !$big;
+    my ( $nd, @d ) = eat('#') ? count() : ();
+    die "a typed container without a count\n" if defined $t && !@d;
+    return obj( items( $d[0], '}', sub { key(), value($t) } ) ) if $obj;
+    return typed( $t, $nd, @d ) if defined $t;
+    arr( cap( items( $d[0], ']', \&value ) ) );
+}
+
+sub typed {    # an array of type $t and dims @d, N-D if $nd (row or col)
+    my ( $t, $nd, @d ) = @_;
+    my $n = prod(@d);
+    fits( $n * ( $SZ{$t} // ( $t =~ /^[TFZ]$/ ? 0 : 1 ) ) );
+    return arr( cap( map { value($t) } 1 .. $n ) ) unless $SZ{$t};    # UBJSON: any type, no markers
+    my @v = map { num($t) } 1 .. ( $n > $max_data ? $PRE : $n );
+    $pos += ( $n - @v ) * $SZ{$t};
+    return arr(@v) if !$nd && @v == $n;
+    '<' . ( $nd ? "[@d] $nd" : "$n values" ) . ': [' . join( ',', @v ) . ( @v < $n ? ']...>' : ']>' );
+}
+
+# structure of arrays: the schema becomes closures giving the text of record $i
+sub soa {    # after [${ or {${: row-major for [, column-major for {
+    local ( $row, $rec, @OFF ) = ( shift, 0 );
+    my $f = struct();
+    die "a SoA record of 0 bytes\n" unless $rec;
+    die "a SoA without a count\n"   unless eat('#');
+    my ( $nd, @d ) = count();
+    local $count   = prod(@d);
+    local $payload = take( $count * $rec );
+    for (@OFF) {    # offset tables and string buffers follow the records, in schema order
+        my ( $t, $o, $s ) = @$_;
+        fits( ( $count + 1 ) * $SZ{$t} );
+        @$o = map { num($t) } 0 .. $count;
+        $o->[$_] > $o->[ $_ + 1 ] and die "a decreasing string offset\n" for 0 .. $count - 1;
+        $$s = take( $o->[-1] );
     }
-    if ( ref($val) eq 'ARRAY' ) {
-        return "[]" unless @$val;
-        return "<array[" . @$val . "]: [" . join( ", ", map { fmt_val($_) } @$val[ 0 .. 3 ] ) . "]...>"
-          if @$val > $max_data;
-        my $short = "[" . join( ", ", map { fmt_val($_) } @$val ) . "]";
-        return $short if @$val <= 10 && length($short) < 80 && !grep { ref($_) && ref($_) ne 'SCALAR' } @$val;
-        return "[\n" . join( ",\n", map { "$pad  " . fmt_val( $_, $ind + 1 ) } @$val ) . "\n$pad]";
+    '<SOA ' . ( $row ? 'row' : 'column' ) . " dims=[@d]> "
+      . arr( more( $count, map { $f->($_) } 0 .. ( $count > $max_data ? $PRE : $count ) - 1 ) );
+}
+
+sub leaf {    # a column of $n bytes a record, after the bytes of the leaves before it
+    my ( $n, $dec ) = @_;
+    my $o = $rec;
+    $rec += $n;
+    sub { $dec->( substr $payload, $row ? $_[0] * $rec + $o : $count * $o + $_[0] * $n, $n ) };
+}
+
+sub struct {    # after {: name, field, ..., }
+    my @kv = items( undef, '}', sub { key(), field() } );
+    sub { my $i = shift; obj( map { ref ? $_->($i) : $_ } @kv ) };
+}
+
+sub field {    # a schema type: fixed, T, Z, S/H with a length, {...}, [...], dictionary or offset table
+    my $m = take(1);
+    return leaf( $SZ{$m}, sub { num( $m, $_[0] ) } ) if $SZ{$m};
+    return leaf( 1, sub { $_[0] eq 'T' ? 'true' : 'false' } ) if $m eq 'T';
+    return sub { 'null' } if $m eq 'Z';
+    return leaf( uint(), sub { str( $_[0] =~ s/\0+$//r, $m ) } ) if $m =~ /^[SH]$/;
+    return struct() if $m eq '{';
+    die 'invalid schema marker ' . mk($m) . "\n" unless $m eq '[';
+    unless ( eat('$') ) { my @e = items( undef, ']', \&field ); return sub { my $i = shift; arr( map { $_->($i) } @e ) } }
+    my $t = take(1);
+    if ( $t =~ /^[SH]$/ ) {    # [$S#n str...: a dictionary, the record holds an index
+        die "a dictionary without a count\n" unless eat('#');
+        my @w  = items( uint(), '', sub { str( take( uint() ), $t ) } );
+        my $it = @w < 256 ? 'U' : @w < 65536 ? 'u' : @w < 2**32 ? 'm' : 'M';
+        return leaf( $SZ{$it}, sub { $w[ num( $it, $_[0] ) ] // 'null' } );
     }
-    if ( ref($val) eq 'HASH' ) {
-        if ( $val->{_soa} ) {
-            my $recs = $val->{_records};
-            my $hdr  = "<SOA $val->{_soa} dims=[@{$val->{_dims}}]>";
-            if ( @$recs > $max_data ) {
-                return
-                    "$hdr [\n"
-                  . join( ",\n", map { "$pad  " . fmt_val( $_, $ind + 1 ) } @$recs[ 0 .. 3 ] )
-                  . ",\n$pad  ...("
-                  . ( @$recs - 4 )
-                  . " more)\n$pad]";
-            }
-            return "$hdr [\n" . join( ",\n", map { "$pad  " . fmt_val( $_, $ind + 1 ) } @$recs ) . "\n$pad]";
-        }
-        my @keys = $val->{_keys} ? @{ $val->{_keys} } : sort keys %$val;
-        my $data = $val->{_data} // $val;
-        return "{}" unless @keys;
-        return "<object[" . @keys . "]>" if @keys > $max_data;
-        return "{\n" . join( ",\n", map { "$pad  \"$_\": " . fmt_val( $data->{$_}, $ind + 1 ) } @keys ) . "\n$pad}";
+    die 'invalid offset type ' . mk($t) . "\n" unless $t =~ /^[iUIulmLM]$/ && eat(']');
+    push @OFF, [ $t, \my @o, \my $s ];    # [$t]: an offset table, the record holds an index
+    leaf( $SZ{$t}, sub {
+        my $k = num( $t, $_[0] );
+        die "a string index out of range\n" if $k >= $count;
+        str( substr $s, $o[$k], $o[ $k + 1 ] - $o[$k] );
+    } );
+}
+
+sub json {    # one JSON value at pos($buf), printed as BJData is
+    $buf =~ /\G\s*/gc;
+    return $1 if $buf =~ /\G(-?[\d.eE+-]+|true|false|null)/gc;
+    if ( $buf =~ /\G"([^"\\]*(?:\\.[^"\\]*)*)"/gcs ) { my $s = $1; utf8::decode($s); return '"' . cut($s) . '"' }
+    $buf =~ /\G([\[{])/gc or die "not JSON\n";
+    my ( $obj, @v ) = $1 eq '{';
+    until ( $buf =~ /\G\s*[\]}]/gc ) {
+        $buf =~ /\G\s*,/gc if @v;
+        push @v, json();
+        next unless $obj;
+        $buf =~ /\G\s*:/gc or die "not JSON\n";
+        push @v, json();
     }
-    return "$val";
+    $obj ? obj(@v) : arr( cap(@v) );
 }
 
-sub read_extension {
-    my $typeid  = read_int();
-    my $bytelen = read_int();
-    my $hex     = unpack( "H*", read_bytes($bytelen) );
-    "<ext:$typeid:$hex>";
+if ( $buf =~ /^\s*[\[{]/ ) {    # JSON, if it parses
+    my @v = eval { my @r; push @r, json() until $buf =~ /\G\s*\z/gc; @r };
+    if (@v) { print "$_\n" for @v; exit }
 }
-
-# Try JSON first
-if ( length($buffer) >= 2 && substr( $buffer, 0, 1 ) =~ /^[\[\{]$/ && substr( $buffer, 1, 1 ) =~ /^[\s"0-9\-\[\{]$/ ) {
-    my $decoded = eval { $JSON->utf8->decode($buffer) };
-    if ($decoded) { print fmt_val($decoded), "\n"; exit 0 }
-}
-
-# Parse BJData
-eval {
-    print fmt_val( read_value() ), "\n";
-    print "\n# " . remaining() . " bytes remaining\n" if remaining() > 0;
+eval { print value(), "\n" while skipN() ne ''; 1 } or do {    # BJData: one or more values
+    print "Error at $pos: $@";
+    for ( my $o = $pos > 32 ? $pos - 32 : 0 ; $o < $pos + 64 && $o < length $buf ; $o += 16 ) {
+        my $c = substr $buf, $o, 16;
+        printf "  %06d: %-32s  %s\n", $o, unpack( 'H*', $c ), $c =~ tr/ -~/./cr;
+    }
+    exit 1;
 };
-if ($@) {
-    print "Error at $pos: $@\n";
-    my ( $start, $end ) = ( $pos > 32 ? $pos - 32 : 0, $pos + 64 < length($buffer) ? $pos + 64 : length($buffer) );
-    print "\nHex [$start:$end]:\n";
-    for ( my $o = $start ; $o < $end ; $o += 16 ) {
-        my $c = substr( $buffer, $o, $o + 16 < $end ? 16 : $end - $o );
-        printf "  %04d: %-32s  %s\n", $o, unpack( "H*", $c ), join '',
-          map { $_ >= 32 && $_ < 127 ? chr($_) : '.' } unpack( "C*", $c );
-    }
-}

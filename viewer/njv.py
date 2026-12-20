@@ -1,421 +1,282 @@
 #!/usr/bin/env python3
-"""
-njv.py - BJData/Binary JSON viewer with SOA support
-Usage: python3 njv.py file.jdb [--max-data 100] [--max-str 200] [--debug] [--big-endian]
-"""
-import sys, struct, json
-from collections import OrderedDict
+# njv.py - print the outline of a BJData (Draft 4), UBJSON or JSON file; a Python port of njv (Perl)
+# Usage: njv.py file.bjd [--max-data 100] [--max-str 200] [--debug] [--big-endian]
+import sys, re, argparse
+from struct import Struct, calcsize, unpack
 
-def make_markers(big_endian=False):
-    e = ">" if big_endian else "<"
-    return {
-        b'Z': (0, None), b'N': (0, None), b'T': (0, None), b'F': (0, None),
-        b'i': (1, e+'b'), b'U': (1, e+'B'), b'I': (2, e+'h'), b'u': (2, e+'H'),
-        b'l': (4, e+'i'), b'm': (4, e+'I'), b'L': (8, e+'q'), b'M': (8, e+'Q'),
-        b'h': (2, e+'e'), b'd': (4, e+'f'), b'D': (8, e+'d'), b'C': (1, e+'B'), b'B': (1, e+'B'),
-    }
+ap = argparse.ArgumentParser(prog='njv.py', description='print the outline of a BJData, UBJSON or JSON file')
+ap.add_argument('file')
+ap.add_argument('--max-data', type=int, default=100, help='values shown of a container (100)')
+ap.add_argument('--max-str', type=int, default=200, help='characters shown of a string (200)')
+ap.add_argument('--debug', action='store_true', help='print the offset of each marker')
+ap.add_argument('--big-endian', '--be', dest='big', action='store_true', help='UBJSON (and BJData Draft 1)')
+A = ap.parse_args()
+buf = open(A.file, 'rb').read()
+sys.stdout.reconfigure(encoding='utf-8')
+sys.setrecursionlimit(20000)
+print('# File: %s (%d bytes)\n' % (A.file, len(buf)))
 
-INT_TYPES = {b'i', b'U', b'I', b'u', b'l', b'm', b'L', b'M'}
-NUM_TYPES = INT_TYPES | {b'h', b'd', b'D'}
-FIXED_TYPES = NUM_TYPES | {b'C', b'B'}
+# struct formats of the fixed-size types; --big-endian reads UBJSON (and BJData Draft 1)
+M = dict(i='b', U='B', I='h', u='H', l='i', m='I', L='q', M='Q', h='e', d='f', D='d', C='B', B='B')
+ST = {t: Struct(('>' if A.big else '<') + f) for t, f in M.items()}
+SZ = {t: s.size for t, s in ST.items()}
+INT = set('iUIulmLM')
 
-class BJDataReader:
-    def __init__(self, data, max_data=100, max_str=200, debug=False, big_endian=False):
-        self.data, self.pos, self.max_data, self.max_str = data, 0, max_data, max_str
-        self.debug, self.depth, self.markers = debug, 0, make_markers(big_endian)
+def g(x, p=15, plus=''):    # C's %.<p>g, with Perl's names of the non-finite numbers
+    s = 'NaN' if x != x else ('-Inf' if x < 0 else 'Inf') if x in (float('inf'), float('-inf')) else '%.*g' % (p, x)
+    return ('+' if plus and s[0] != '-' else '') + s
 
-    def log(self, msg):
-        if self.debug: print(f"# {self.pos:6}: {'  '*self.depth}{msg}")
+def nv(x): return '0' if x == 0 else g(x)    # a float as Perl prints it
 
-    def remaining(self): return len(self.data) - self.pos
+# reserved extension types: name, struct format of the payload, display function
+EXT = {1: ('epoch_s', '<I', str), 2: ('epoch_us', '<q', str), 3: ('epoch_ns', '<qI', lambda s, n: '%d.%09d' % (s, n)),
+       4: ('date', '<hBB', lambda *v: '%d-%02d-%02d' % v), 5: ('time_s', '<BBBx', lambda *v: '%02d:%02d:%02d' % v),
+       6: ('datetime_us', '<q', str), 7: ('timedelta_us', '<q', str),
+       8: ('complex64', '<ff', lambda a, b: g(a, 7) + g(b, 7, '+') + 'i'),
+       9: ('complex128', '<dd', lambda a, b: g(a, 15) + g(b, 15, '+') + 'i'),
+       10: ('uuid', '16s', lambda r: '-'.join(r.hex()[a:b] for a, b in ((0, 8), (8, 12), (12, 16), (16, 20), (20, 32))))}
 
-    def read(self, n):
-        if self.pos + n > len(self.data): raise EOFError(f"EOF at {self.pos}")
-        result = self.data[self.pos:self.pos+n]
-        self.pos += n
-        return result
+PRE = min(A.max_data, 4)    # values shown of a container longer than --max-data
+pos = depth = 0
+row, rec, cnt, payload, OFF = False, 0, 0, b'', []    # the SoA being read
 
-    def peek(self, n=1): return self.data[self.pos:self.pos+n]
+class Err(Exception): pass
+def die(msg): raise Err(msg)
 
-    def read_int(self, marker=None):
-        if marker is None: marker = self.read(1)
-        size, fmt = self.markers[marker]
-        return struct.unpack(fmt, self.read(size))[0]
+# reading bytes
+def fits(n):
+    if n > len(buf) - pos: die('a count larger than the data')
+def take(n):
+    global pos
+    fits(n); pos += n
+    return buf[pos - n:pos]
+def take1(): return chr(take(1)[0])
+def peek(): return chr(buf[pos]) if pos < len(buf) else ''
+def eat(c):    # consume c if it is next
+    global pos
+    if peek() != c: return False
+    pos += 1
+    return True
+def skipN():    # skip no-ops, return the next byte
+    global pos
+    while pos < len(buf) and buf[pos] == 78: pos += 1
+    return peek()
+def mk(c): return "'%s'" % c if len(c) == 1 and '!' <= c <= '~' else '0x%02x' % (ord(c) if c else 0)
+def prod(d):
+    n = 1
+    for x in d: n *= x
+    return n
 
-    def read_string(self):
-        length = self.read_int()
-        return self.read(length).decode('utf-8', errors='replace') if length else ""
+def raw(t, b=None): return ST[t].unpack(take(SZ[t]) if b is None else b)[0]
 
-    def read_typed_values(self, marker, count):
-        if marker in (b'T', b'F'): return [self.read(1) == b'T' for _ in range(count)]
-        size, fmt = self.markers[marker]
-        if count * size > self.remaining(): return "<truncated>"
-        if count > self.max_data:
-            vals = [struct.unpack(fmt, self.read(size))[0] for _ in range(min(8, count))]
-            self.read((count - len(vals)) * size)
-            return f"<{count} values: {vals[:4]}...>"
-        return [struct.unpack(fmt, self.read(size))[0] for _ in range(count)]
+def num(t, b=None):    # a value of fixed-size type t, from the bytes b or the input
+    v = raw(t, b)
+    return nv(v) if t in 'hD' else g(v, 7) if t == 'd' else quote(bytes([v])) if t == 'C' else str(v)
 
-    def read_value(self):
-        marker = self.read(1)
-        self.log(f"marker: {chr(marker[0]) if 32 <= marker[0] < 127 else marker.hex()}")
-        if marker == b'Z': return None
-        if marker == b'N': return self.read_value()
-        if marker == b'T': return True
-        if marker == b'F': return False
-        if marker in NUM_TYPES:
-            size, fmt = self.markers[marker]
-            return struct.unpack(fmt, self.read(size))[0]
-        if marker == b'C': return chr(self.read(1)[0])
-        if marker == b'B': return self.read(1)[0]
-        if marker in (b'S', b'H'): return self.read_string()
-        if marker == b'E': return self.read_extension()
-        if marker == b'[': self.log("array ["); return self.read_array()
-        if marker == b'{': self.log("object {"); return self.read_object()
-        raise ValueError(f"Unknown marker {marker!r} at {self.pos-1}")
+def uint():    # an integer with its marker: a count, length or dimension
+    t = take1()
+    if t not in INT: die('expected an integer, found ' + mk(t))
+    v = raw(t)
+    if v < 0: die('negative count %d' % v)
+    return v
 
-    def read_array(self):
-        self.depth += 1
-        elem_type, count = None, None
-        if self.peek() == b'$':
-            self.read(1)
-            elem_type = self.read(1)
-            self.log(f"type: {chr(elem_type[0])}")
-            if elem_type == b'{':
-                result = self.read_soa('row', True)
-                self.depth -= 1
-                return result
-        if self.peek() == b'#':
-            self.read(1)
-            if self.peek() == b'[':
-                self.read(1)
-                col_major = self.peek() == b'['
-                if col_major: self.read(1)
-                dims = self.read_dims()
-                if col_major and self.peek() == b']': self.read(1)
-                result = self.read_nd_array(elem_type, dims, col_major)
-                self.depth -= 1
-                return result
-            count = self.read_int()
-            self.log(f"count: {count}")
-        if count is not None and elem_type:
-            result = self.read_typed_values(elem_type, count)
-        elif count is not None:
-            result = [self.read_value() for _ in range(count)]
-        else:
-            result = []
-            while self.peek() != b']': result.append(self.read_value())
-            self.read(1)
-        self.depth -= 1
-        return result
+# text
+ESC = {'\n': '\\n', '\t': '\\t', '\r': '\\r'}
+def utf8(b):
+    try: return b.decode('utf-8')
+    except UnicodeDecodeError: return b.decode('latin-1')
+def cut(s):
+    h = int(A.max_str / 2)
+    return s[:h] + '...' + s[-h:] if len(s) > A.max_str else s
 
-    def read_dims(self):
-        elem_type, count = None, None
-        if self.peek() == b'$': self.read(1); elem_type = self.read(1)
-        if self.peek() == b'#': self.read(1); count = self.read_int()
-        if count and elem_type: dims = self.read_typed_values(elem_type, count)
-        elif count: dims = [self.read_int() for _ in range(count)]
-        else:
-            dims = []
-            while self.peek() != b']': dims.append(self.read_value())
-            self.read(1)
-        self.log(f"dims: {dims}")
-        return dims
+def quote(b, m=None):    # bytes as a quoted string (UTF-8 if valid, else Latin-1); H, a big number, unquoted
+    s = cut(utf8(b))
+    if m == 'H': return s
+    s = re.sub(r'(["\\])', r'\\\1', s)
+    return '"' + re.sub(r'[\x00-\x1f]', lambda c: ESC.get(c[0], '\\u%04x' % ord(c[0])), s) + '"'
+def key(): return quote(take(uint()))
+def ind(s): return s.replace('\n', '\n  ')
+def more(n, l): return l + ['... (%d more)' % (n - len(l))] if n > len(l) else l    # l of n items
+def cap(l): return more(len(l), l[:PRE] if len(l) > A.max_data else l)
 
-    def read_nd_array(self, elem_type, dims, col_major):
-        total = 1
-        for d in dims: total *= d
-        size, fmt = self.markers[elem_type]
-        if total * size > self.remaining(): return f"<{dims} {'col' if col_major else 'row'}: truncated>"
-        if total > self.max_data:
-            vals = [struct.unpack(fmt, self.read(size))[0] for _ in range(min(8, total))]
-            self.read((total - len(vals)) * size)
-            return f"<{dims} {'col' if col_major else 'row'}: {vals[:4]}...>"
-        return [struct.unpack(fmt, self.read(size))[0] for _ in range(total)]
+def arr(l):    # a list: on one line if short and flat, else an item a line
+    s = '[' + ', '.join(l) + ']'
+    return s if len(l) <= 10 and len(s) < 80 and '\n' not in s else '[\n' + ',\n'.join('  ' + ind(x) for x in l) + '\n]'
 
-    def read_object(self):
-        self.depth += 1
-        elem_type, count = None, None
-        if self.peek() == b'$':
-            self.read(1)
-            elem_type = self.read(1)
-            self.log(f"type: {chr(elem_type[0])}")
-            if elem_type == b'{':
-                result = self.read_soa('column', True)
-                self.depth -= 1
-                return result
-        if self.peek() == b'#':
-            self.read(1)
-            count = self.read_int()
-            self.log(f"count: {count}")
-        result, i = OrderedDict(), 0
-        while (count is None and self.peek() != b'}') or (count is not None and i < count):
-            key = self.read(self.read_int()).decode('utf-8', errors='replace')
-            self.log(f"key: {key}")
-            if elem_type:
-                size, fmt = self.markers[elem_type]
-                result[key] = struct.unpack(fmt, self.read(size))[0]
-            else:
-                result[key] = self.read_value()
-            i += 1
-        if count is None: self.read(1)
-        self.depth -= 1
-        return result
+def obj(kv):    # (name, value) pairs: a member a line
+    return '{\n' + ',\n'.join('  ' + x for x in cap([k + ': ' + ind(v) for k, v in kv])) + '\n}' if kv else '{}'
 
-    # === SOA Support ===
-    def read_soa(self, layout, brace_consumed=False):
-        self.log(f"SOA {layout}-major")
-        schema = self.read_schema(brace_consumed)
-        while self.peek() == b'N': self.read(1)
-        if self.peek() != b'#': raise ValueError(f"Expected # after SOA schema at {self.pos}")
-        self.read(1)
-        if self.peek() == b'[':
-            self.read(1)
-            col_major = self.peek() == b'['
-            if col_major: self.read(1)
-            dims = self.read_dims()
-            if col_major and self.peek() == b']': self.read(1)
-            count = 1
-            for d in dims: count *= d
-        else:
-            count = self.read_int()
-            dims = [count]
-        self.log(f"SOA count={count} dims={dims}")
-        return {"_SOA_": layout, "_dims_": dims, "_records_": self.decode_soa(schema, count, layout)}
+# values
+def value(m=None):    # one value: its marker is read, or is m in a typed container
+    m = m or take1()
+    if A.debug: print('# %6d: %s%s' % (pos, '  ' * depth, mk(m)))
+    if m in 'ZTF' and m: return {'Z': 'null', 'T': 'true', 'F': 'false'}[m]
+    if m in SZ: return num(m)
+    if m in ('S', 'H'): return quote(take(uint()), m)
+    if m == 'E': return ext()
+    if m in ('[', '{'): return container(m)
+    die('unknown marker ' + mk(m))
 
-    def read_schema(self, brace_consumed=False):
-        if not brace_consumed and self.read(1) != b'{': raise ValueError("Expected { for schema")
-        schema = []
-        while self.peek() != b'}':
-            name = self.read(self.read_int()).decode('utf-8')
-            schema.append(self.read_field_type(name))
-        self.read(1)
-        self.log(f"schema: {[(f['name'], f.get('enc', f['type'])) for f in schema]}")
-        return schema
+def ext():    # [E][type id][length][payload]
+    i = uint()
+    r = take(uint())
+    name, f, show = EXT.get(i, (None, '', None))
+    if name and len(r) == calcsize(f): return '<%s: %s>' % (name, show(*unpack(f, r)))
+    return '<ext:%d:%s>' % (i, r.hex())
 
-    def read_field_type(self, name):
-        marker = self.peek()
-        # Fixed-size numeric types
-        if marker in FIXED_TYPES:
-            self.read(1)
-            size, fmt = self.markers[marker]
-            return {'name': name, 'type': 'fixed', 'bytes': size, 'fmt': fmt, 'marker': marker}
-        # Boolean
-        if marker in (b'T', b'F'):
-            self.read(1)
-            return {'name': name, 'type': 'bool', 'bytes': 1}
-        # Null placeholder
-        if marker == b'Z':
-            self.read(1)
-            return {'name': name, 'type': 'null', 'bytes': 0}
-        # Fixed-length string/highprec
-        if marker in (b'S', b'H'):
-            self.read(1)
-            return {'name': name, 'type': 'str', 'enc': 'fixed', 'bytes': self.read_int()}
-        # Array types
-        if marker == b'[':
-            self.read(1)
-            if self.peek() == b'$':
-                self.read(1)
-                inner = self.read(1)
-                # Dict-based string: [$S#<n><strings>
-                if inner in (b'S', b'H'):
-                    self.read(1)  # #
-                    num_entries = self.read_int()
-                    dictionary = [self.read_string() for _ in range(num_entries)]
-                    index_bytes = 1 if num_entries <= 255 else (2 if num_entries <= 65535 else 4)
-                    index_marker = b'U' if index_bytes == 1 else (b'u' if index_bytes == 2 else b'm')
-                    return {'name': name, 'type': 'str', 'enc': 'dict', 'bytes': index_bytes,
-                            'dict': dictionary, 'index_marker': index_marker}
-                # Offset-based string: [$<int-type>]
-                if inner in INT_TYPES:
-                    self.read(1)  # ]
-                    size, fmt = self.markers[inner]
-                    return {'name': name, 'type': 'str', 'enc': 'offset', 'bytes': size,
-                            'index_marker': inner, 'index_fmt': fmt}
-            # Fixed array: [ddd] or [TTT]
-            elems, total_bytes = [], 0
-            while self.peek() != b']':
-                elem_marker = self.read(1)
-                if elem_marker in FIXED_TYPES:
-                    size, fmt = self.markers[elem_marker]
-                    elems.append({'type': 'fixed', 'bytes': size, 'fmt': fmt, 'marker': elem_marker})
-                    total_bytes += size
-                elif elem_marker in (b'T', b'F'):
-                    elems.append({'type': 'bool', 'bytes': 1})
-                    total_bytes += 1
-            self.read(1)
-            return {'name': name, 'type': 'array', 'elems': elems, 'bytes': total_bytes}
-        # Nested struct
-        if marker == b'{':
-            self.read(1)
-            sub_schema = self.read_schema(True)
-            return {'name': name, 'type': 'struct', 'schema': sub_schema,
-                    'bytes': sum(f['bytes'] for f in sub_schema)}
-        raise ValueError(f"Unknown schema type {marker!r} at {self.pos}")
+def items(n, end, f):    # n items, or items up to the byte end; no-ops before each are skipped
+    global pos
+    v = []
+    if n is not None:
+        fits(n)
+        for _ in range(n):
+            skipN()
+            v.append(f())
+        return v
+    while skipN() != end: v.append(f())
+    pos += 1
+    return v
 
-    def read_extension(self):
-        typeid = self.read_int()
-        bytelen = self.read_int()
-        payload = self.read(bytelen)
-        return f"<ext:{typeid}:{payload.hex()}>"
+def count():    # after #: (None, [n]), or N-D dims: ('row', dims) for [dims], ('col', dims) for [[dims]]
+    if not eat('['): return None, [uint()]
+    col = eat('[')
+    d = dims()
+    if col and not eat(']'): die('expected ] after the dims')
+    return 'col' if col else 'row', d
 
-    def decode_soa(self, schema, count, layout):
-        record_bytes = sum(field['bytes'] for field in schema)
-        payload = self.read(record_bytes * count)
-        # Read offset tables and string buffers for offset-based fields
-        for field in schema:
-            if field.get('enc') == 'offset':
-                size, fmt = self.markers[field['index_marker']][0], field['index_fmt']
-                field['offsets'] = [struct.unpack(fmt, self.read(size))[0] for _ in range(count + 1)]
-                field['strbuf'] = self.read(field['offsets'][-1]).decode('utf-8', errors='replace') if field['offsets'][-1] else ""
-        # Decode based on layout
-        if layout == 'column':
-            columns, pos = {}, 0
-            for field in schema:
-                field_bytes = field['bytes'] * count
-                columns[field['name']] = self.decode_column(field, payload[pos:pos+field_bytes], count)
-                pos += field_bytes
-            return [OrderedDict((f['name'], columns[f['name']][i]) for f in schema) for i in range(count)]
-        else:  # row-major
-            records = []
-            for i in range(count):
-                record, pos = OrderedDict(), i * record_bytes
-                for field in schema:
-                    record[field['name']] = self.decode_field(field, payload[pos:pos+field['bytes']], i)
-                    pos += field['bytes']
-                records.append(record)
-            return records
+def dims():    # after [: integers, typed ($) and counted (#), counted, or up to ]
+    t = take1() if eat('$') else None
+    n = uint() if eat('#') else None
+    if t is None: return items(n, ']', uint)
+    if n is None or t not in INT: die('invalid dims type ' + mk(t))
+    fits(n * SZ[t])
+    return [raw(t) for _ in range(n)]
 
-    def decode_column(self, field, data, count):
-        ftype, fbytes = field['type'], field['bytes']
-        if ftype == 'fixed':
-            return [struct.unpack(field['fmt'], data[i*fbytes:(i+1)*fbytes])[0] for i in range(count)]
-        if ftype == 'bool':
-            return [data[i] == ord('T') for i in range(count)]
-        if ftype == 'null':
-            return [None] * count
-        if ftype == 'str':
-            enc = field['enc']
-            if enc == 'fixed':
-                return [data[i*fbytes:(i+1)*fbytes].decode('utf-8', errors='replace').rstrip('\x00') for i in range(count)]
-            if enc == 'dict':
-                idx_fmt = self.markers[field['index_marker']][1]
-                return [field['dict'][struct.unpack(idx_fmt, data[i*fbytes:(i+1)*fbytes])[0]] for i in range(count)]
-            if enc == 'offset':
-                results = []
-                for i in range(count):
-                    idx = struct.unpack(field['index_fmt'], data[i*fbytes:(i+1)*fbytes])[0]
-                    results.append(field['strbuf'][field['offsets'][idx]:field['offsets'][idx+1]])
-                return results
-        if ftype == 'array':
-            results = []
-            for i in range(count):
-                arr, pos = [], 0
-                for elem in field['elems']:
-                    elem_data = data[i*fbytes+pos:i*fbytes+pos+elem['bytes']]
-                    if elem['type'] == 'fixed':
-                        arr.append(struct.unpack(elem['fmt'], elem_data)[0])
-                    else:
-                        arr.append(elem_data[0] == ord('T'))
-                    pos += elem['bytes']
-                results.append(arr)
-            return results
-        if ftype == 'struct':
-            return [self.decode_struct(field['schema'], data[i*fbytes:(i+1)*fbytes]) for i in range(count)]
-        return [None] * count
-
-    def decode_field(self, field, data, idx):
-        ftype = field['type']
-        if ftype == 'fixed': return struct.unpack(field['fmt'], data)[0]
-        if ftype == 'bool': return data[0] == ord('T')
-        if ftype == 'null': return None
-        if ftype == 'str':
-            enc = field['enc']
-            if enc == 'fixed': return data.decode('utf-8', errors='replace').rstrip('\x00')
-            if enc == 'dict': return field['dict'][struct.unpack(self.markers[field['index_marker']][1], data)[0]]
-            if enc == 'offset':
-                idx = struct.unpack(field['index_fmt'], data)[0]
-                return field['strbuf'][field['offsets'][idx]:field['offsets'][idx+1]]
-        if ftype == 'array':
-            arr, pos = [], 0
-            for elem in field['elems']:
-                if elem['type'] == 'fixed':
-                    arr.append(struct.unpack(elem['fmt'], data[pos:pos+elem['bytes']])[0])
-                else:
-                    arr.append(data[pos] == ord('T'))
-                pos += elem['bytes']
-            return arr
-        if ftype == 'struct': return self.decode_struct(field['schema'], data)
-        return None
-
-    def decode_struct(self, schema, data):
-        result, pos = OrderedDict(), 0
-        for field in schema:
-            result[field['name']] = self.decode_field(field, data[pos:pos+field['bytes']], 0)
-            pos += field['bytes']
-        return result
-
-
-def format_value(value, max_data=100, max_str=200, indent=0):
-    prefix = "  " * indent
-    if value is None: return "null"
-    if isinstance(value, bool): return "true" if value else "false"
-    if isinstance(value, str):
-        if value.startswith("<") and "..." in value: return value
-        displayed = value if len(value) <= max_str else value[:max_str//2] + "..." + value[-max_str//2:]
-        return f'"{displayed}"'
-    if isinstance(value, (int, float)): return repr(value)
-    if isinstance(value, list):
-        if not value: return "[]"
-        if len(value) > max_data: return f"<array[{len(value)}]: {value[:4]}...>"
-        if len(value) <= 10 and all(isinstance(x, (int, float, bool, str)) and (not isinstance(x, str) or len(x) < 20) for x in value):
-            short = "[" + ", ".join(format_value(x, max_data, max_str) for x in value) + "]"
-            if len(short) < 80: return short
-        return "[\n" + ",\n".join(prefix + "  " + format_value(x, max_data, max_str, indent+1) for x in value) + "\n" + prefix + "]"
-    if isinstance(value, dict):
-        if not value: return "{}"
-        if "_SOA_" in value:
-            records = value["_records_"]
-            header = f"<SOA {value['_SOA_']} dims={value['_dims_']}>"
-            if len(records) > max_data:
-                return header + " [\n" + ",\n".join(prefix + "  " + format_value(r, max_data, max_str, indent+1) for r in records[:4]) + f",\n{prefix}  ...({len(records)-4} more)\n{prefix}]"
-            return header + " [\n" + ",\n".join(prefix + "  " + format_value(r, max_data, max_str, indent+1) for r in records) + "\n" + prefix + "]"
-        if len(value) > max_data: return f"<object[{len(value)}]>"
-        return "{\n" + ",\n".join(prefix + f'  "{k}": ' + format_value(v, max_data, max_str, indent+1) for k, v in value.items()) + "\n" + prefix + "}"
-    return str(value)
-
-
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: python3 njv.py <file> [--max-data N] [--max-str N] [--debug] [--big-endian]")
-        sys.exit(1)
-    filename, max_data, max_str = sys.argv[1], 100, 200
-    debug = "--debug" in sys.argv
-    big_endian = "--big-endian" in sys.argv or "--be" in sys.argv
-    for i, arg in enumerate(sys.argv):
-        if arg == "--max-data": max_data = int(sys.argv[i+1])
-        if arg == "--max-str": max_str = int(sys.argv[i+1])
-    with open(filename, "rb") as f: data = f.read()
-    print(f"# File: {filename} ({len(data)} bytes)\n")
-    # Try JSON first
-    if len(data) >= 2 and chr(data[0]) in '{[' and chr(data[1]) in ' \t\n\r"0123456789-[{':
-        try:
-            print(format_value(json.loads(data.decode('utf-8'), object_pairs_hook=OrderedDict), max_data, max_str))
-            return
-        except: pass
-    # Parse as BJData
-    reader = BJDataReader(data, max_data, max_str, debug, big_endian)
+def container(c):    # after [ or {: an array or object, optionally with a type ($) and count (#)
+    global depth
+    o = c == '{'
+    depth += 1
     try:
-        print(format_value(reader.read_value(), max_data, max_str))
-        if reader.remaining() > 0: print(f"\n# {reader.remaining()} bytes remaining")
-    except Exception as e:
-        print(f"Error at {reader.pos}: {e}")
-        if debug: import traceback; traceback.print_exc()
-        start, end = max(0, reader.pos-32), min(len(data), reader.pos+64)
-        print(f"\nHex [{start}:{end}]:")
-        for i in range(start, end, 16):
-            chunk = data[i:min(i+16, end)]
-            print(f"  {i:04d}: {chunk.hex()}  {''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)}")
+        t = take1() if eat('$') else None
+        if t == '{' and not A.big: return soa(not o)
+        if t is not None and t not in SZ and not A.big: die('invalid container type ' + mk(t))
+        nd, d = count() if eat('#') else (None, [])
+        if t is not None and not d: die('a typed container without a count')
+        n = d[0] if d else None
+        if o: return obj(items(n, '}', lambda: (key(), value(t))))
+        if t is not None: return typed(t, nd, d)
+        return arr(cap(items(n, ']', value)))
+    finally:
+        depth -= 1
 
-if __name__ == "__main__": main()
+def typed(t, nd, d):    # an array of type t and dims d, N-D if nd (row or col)
+    global pos
+    n = prod(d)
+    fits(n * SZ.get(t, 0 if t in ('T', 'F', 'Z') else 1))
+    if t not in SZ: return arr(cap([value(t) for _ in range(n)]))    # UBJSON: any type, no markers
+    v = [num(t) for _ in range(PRE if n > A.max_data else n)]
+    pos += (n - len(v)) * SZ[t]
+    if not nd and len(v) == n: return arr(v)
+    return '<' + ('[%s] %s' % (' '.join(map(str, d)), nd) if nd else '%d values' % n) + ': [' + ','.join(v) + (']...>' if len(v) < n else ']>')
+
+# structure of arrays: the schema becomes closures giving the text of record i
+def soa(r):    # after [${ or {${: row-major for [, column-major for {
+    global row, rec, cnt, payload, OFF
+    saved = row, rec, cnt, payload, OFF
+    row, rec, OFF = r, 0, []
+    try:
+        f = struct()
+        if not rec: die('a SoA record of 0 bytes')
+        if not eat('#'): die('a SoA without a count')
+        nd, d = count()
+        cnt = prod(d)
+        payload = take(cnt * rec)
+        for t, o, s in OFF:    # offset tables and string buffers follow the records, in schema order
+            fits((cnt + 1) * SZ[t])
+            o[:] = [raw(t) for _ in range(cnt + 1)]
+            if any(o[j] > o[j + 1] for j in range(cnt)): die('a decreasing string offset')
+            s[0] = take(o[-1])
+        return '<SOA %s dims=[%s]> ' % ('row' if row else 'column', ' '.join(map(str, d))) + \
+            arr(more(cnt, [f(i) for i in range(PRE if cnt > A.max_data else cnt)]))
+    finally:
+        row, rec, cnt, payload, OFF = saved
+
+def leaf(n, dec):    # a column of n bytes a record, after the bytes of the leaves before it
+    global rec
+    o = rec
+    rec += n
+    return lambda i: dec(payload[i * rec + o:i * rec + o + n] if row else payload[cnt * o + i * n:cnt * o + i * n + n])
+
+def struct():    # after {: name, field, ..., }
+    kv = items(None, '}', lambda: (key(), field()))
+    return lambda i: obj([(k, f(i)) for k, f in kv])
+
+def field():    # a schema type: fixed, T, Z, S/H with a length, {...}, [...], dictionary or offset table
+    m = take1()
+    if m in SZ: return leaf(SZ[m], lambda b: num(m, b))
+    if m == 'T': return leaf(1, lambda b: 'true' if b == b'T' else 'false')
+    if m == 'Z': return lambda i: 'null'
+    if m in ('S', 'H'): return leaf(uint(), lambda b: quote(b.rstrip(b'\0'), m))
+    if m == '{': return struct()
+    if m != '[': die('invalid schema marker ' + mk(m))
+    if not eat('$'):
+        e = items(None, ']', field)
+        return lambda i: arr([x(i) for x in e])
+    t = take1()
+    if t in ('S', 'H'):    # [$S#n str...: a dictionary, the record holds an index
+        if not eat('#'): die('a dictionary without a count')
+        w = items(uint(), '', lambda: quote(take(uint()), t))
+        it = 'U' if len(w) < 256 else 'u' if len(w) < 65536 else 'm' if len(w) < 2**32 else 'M'
+        return leaf(SZ[it], lambda b: w[raw(it, b)] if raw(it, b) < len(w) else 'null')
+    if not (t in INT and eat(']')): die('invalid offset type ' + mk(t))
+    o, s = [], [b'']    # [$t]: an offset table, the record holds an index
+    OFF.append((t, o, s))
+    def dec(b):
+        k = raw(t, b)
+        if k >= cnt: die('a string index out of range')
+        return quote(s[0][o[k]:o[k + 1]])
+    return leaf(SZ[t], dec)
+
+R = {k: re.compile(v, re.S) for k, v in dict(ws=rb'\s*', num=rb'(-?[\d.eE+-]+|true|false|null)', open=rb'[\[{]',
+     str=rb'"([^"\\]*(?:\\.[^"\\]*)*)"', close=rb'\s*[\]}]', comma=rb'\s*,', colon=rb'\s*:', end=rb'\s*\Z').items()}
+jp = 0
+def match(k):    # match the pattern k at jp, moving past it
+    global jp
+    m = R[k].match(buf, jp)
+    if m: jp = m.end()
+    return m
+
+def json():    # one JSON value at jp, printed as BJData is
+    match('ws')
+    m = match('num')
+    if m: return m[1].decode()
+    m = match('str')
+    if m: return '"' + cut(utf8(m[1])) + '"'
+    m = match('open') or die('not JSON')
+    o, v = m[0] == b'{', []
+    while not match('close'):
+        if v: match('comma')
+        k = json()
+        if o:
+            match('colon') or die('not JSON')
+            k = (k, json())
+        v.append(k)
+    return obj(v) if o else arr(cap(v))
+
+if re.match(rb'\s*[\[{]', buf):    # JSON, if it parses
+    v = []
+    try:
+        while not match('end'): v.append(json())
+    except (Err, RecursionError):
+        v = []
+    if v:
+        print('\n'.join(v))
+        sys.exit()
+try:    # BJData: one or more values
+    while skipN() != '': print(value())
+except Exception as e:
+    print('Error at %d: %s' % (pos, e if isinstance(e, Err) else '%s: %s' % (type(e).__name__, e)))
+    for o in range(max(pos - 32, 0), min(pos + 64, len(buf)), 16):
+        c = buf[o:o + 16]
+        print('  %06d: %-32s  %s' % (o, c.hex(), ''.join(chr(x) if 32 <= x < 127 else '.' for x in c)))
+    sys.exit(1)
